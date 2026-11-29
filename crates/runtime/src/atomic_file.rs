@@ -20,7 +20,7 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
    replace(path, bytes)
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
    if let Some(parent) = path.parent() {
       fs::create_dir_all(parent)?;
    }
