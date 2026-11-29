@@ -12,7 +12,10 @@ use std::{
       BTreeSet,
    },
    fs,
-   io::{self, ErrorKind},
+   io::{
+      self,
+      ErrorKind,
+   },
    path::Path,
    sync::{
       Mutex,
@@ -751,10 +754,7 @@ mod tests {
          .duration_since(std::time::UNIX_EPOCH)
          .unwrap()
          .as_nanos();
-      let home = std::env::temp_dir().join(format!(
-         "sunbird-stage-{}-{stamp}",
-         std::process::id()
-      ));
+      let home = std::env::temp_dir().join(format!("sunbird-stage-{}-{stamp}", std::process::id()));
       fs::create_dir_all(home.join(STAGED)).unwrap();
       home
    }

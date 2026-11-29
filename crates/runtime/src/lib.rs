@@ -521,8 +521,8 @@ pub enum Uninstalled {
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let file = state.plugins_dir().join(format!("{name}.js"));
-   update::discard_staged(&state.home, name)?;
    std::fs::remove_file(&file).map_err(io_error(&file))?;
+   update::discard_staged(&state.home, name)?;
    Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
 }
 
