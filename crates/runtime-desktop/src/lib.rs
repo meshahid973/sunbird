@@ -6,6 +6,7 @@
 
 mod accessories;
 mod badges;
+mod cache;
 mod call_idle;
 mod client_commands;
 mod commands;

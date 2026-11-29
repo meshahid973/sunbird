@@ -227,7 +227,11 @@ fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>)> {
       .collect()
 }
 
-fn evaluate_accessories_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAccessory> {
+fn evaluate_accessories_in_ctx<'js>(
+   ctx: &Ctx<'js>,
+   message_id: u64,
+   revision: u64,
+) -> Vec<RenderedAccessory> {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
    };
@@ -259,10 +263,12 @@ fn evaluate_accessories_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<Rend
                let prio = acc.priority;
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
-                     if let Some(item) = parse_rendered(&resolved, prio) {
+                     if accessories::is_current(mid, revision)
+                        && let Some(item) = parse_rendered(&resolved, prio)
+                     {
                         let mut all = evaluate_sync_only(&ctx, mid, Some((prio, item)));
                         all.sort_by_key(|a| a.priority);
-                        accessories::set_rendered(mid, all);
+                        accessories::set_rendered_async(mid, all, revision);
                      }
                   })
                {
@@ -319,8 +325,12 @@ fn evaluate_sync_only<'js>(
 }
 
 /// Evaluates every registered desktop `addMessageAccessory` for `message_id`.
-pub fn render_accessories(engine: &Engine, message_id: u64) -> Vec<RenderedAccessory> {
-   engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id))
+pub fn render_accessories(
+   engine: &Engine,
+   message_id: u64,
+   revision: u64,
+) -> Vec<RenderedAccessory> {
+   engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
 }
 
 /// The plugin API name registering `place`'s decorations.
@@ -578,8 +588,10 @@ fn add_message_accessory<'js>(
       "update",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: Opt<String>| {
          if let Some(mid) = message_id.0.and_then(|s| s.parse::<u64>().ok()) {
-            let items = evaluate_accessories_in_ctx(&ctx, mid);
-            accessories::set_rendered(mid, items);
+            if let Some(revision) = accessories::begin_render(mid) {
+               let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
+               accessories::set_rendered(mid, items, revision);
+            }
          } else {
             accessories::clear_cache();
             accessories::invalidate_discord_windows();
