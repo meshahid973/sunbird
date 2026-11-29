@@ -4,7 +4,6 @@
 //! bar, and a detour on the body builder recolors the body text for a tint.
 
 use std::{
-   collections::HashMap,
    ffi::c_void,
    ptr,
    sync::{
@@ -29,6 +28,10 @@ use phoenix_sigs::locate::{
 };
 
 use crate::{
+   cache::{
+      BoundedCache,
+      batch,
+   },
    double_click,
    gpui::{
       self,
@@ -102,24 +105,11 @@ static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static CACHE: LazyLock<RwLock<HashMap<u64, CacheEntry>>> =
-   LazyLock::new(|| RwLock::new(HashMap::new()));
+static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
+   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
 static WORKER_TX: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
 const MAX_CACHE_ENTRIES: usize = 8192;
-
-/// Caches `entry` for `message_id`, dropping everything once the cache is full,
-/// and returns what it replaced.
-fn cache(
-   map: &mut HashMap<u64, CacheEntry>,
-   message_id: u64,
-   entry: CacheEntry,
-) -> Option<CacheEntry> {
-   if map.len() > MAX_CACHE_ENTRIES {
-      map.clear();
-   }
-   map.insert(message_id, entry)
-}
 
 pub fn set_active_count(count: usize) {
    ACTIVE_COUNT.store(count, Ordering::Release);
@@ -134,15 +124,46 @@ pub fn clear_cache() {
    }
 }
 
-/// Stores freshly evaluated accessories for `message_id` and requests a repaint
-/// of Discord's window so edits/deletes appear immediately.
-pub fn set_rendered(message_id: u64, mut items: Vec<RenderedAccessory>) {
+/// An explicit update supersedes the previous render and its promises.
+pub fn begin_render(message_id: u64) -> Option<u64> {
+   let mut map = CACHE.write().ok()?;
+   map.insert(message_id, CacheEntry::Pending);
+   map.revision(message_id)
+}
+
+/// Keep the synchronous result only if no promise already completed this
+/// render.
+fn publish(
+   message_id: u64,
+   mut items: Vec<RenderedAccessory>,
+   revision: u64,
+   async_result: bool,
+) -> bool {
    items.sort_by_key(|a| a.priority);
-   let changed = CACHE.write().is_ok_and(|mut map| {
-      let prev = cache(&mut map, message_id, CacheEntry::Ready(items));
-      prev.as_ref() != map.get(&message_id)
-   });
-   if changed {
+   CACHE.write().is_ok_and(|mut map| {
+      if !async_result && !matches!(map.get(message_id), Some(CacheEntry::Pending)) {
+         return false;
+      }
+      let previous = map.replace_at(message_id, revision, CacheEntry::Ready(items));
+      previous.is_some_and(|old| Some(&old) != map.get(message_id))
+   })
+}
+
+pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
+   if publish(message_id, items, revision, false) {
+      invalidate_discord_windows();
+   }
+}
+
+pub fn is_current(message_id: u64, revision: u64) -> bool {
+   CACHE
+      .read()
+      .is_ok_and(|map| map.revision(message_id) == Some(revision))
+}
+
+/// Late promises cannot restore an evicted, cleared or superseded entry.
+pub fn set_rendered_async(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
+   if publish(message_id, items, revision, true) {
       invalidate_discord_windows();
    }
 }
@@ -154,26 +175,27 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
          .name("sunbird-msg-acc".to_owned())
          .spawn(move || {
             while let Ok(id) = rx.recv() {
-               // Coalesce burst requests for the same message ID.
-               let mut batch = vec![id];
-               while let Ok(more) = rx.try_recv() {
-                  if !batch.contains(&more) {
-                     batch.push(more);
-                  }
-               }
                let mut any_visible = false;
-               for mid in batch {
+               for mid in batch(id, &rx) {
                   if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
                      break;
                   }
-                  let mut items = phoenix_runtime::engine()
-                     .map_or_default(|engine| crate::js::ui::render_accessories(&engine, mid));
-                  items.sort_by_key(|a| a.priority);
+                  let Some(revision) = CACHE.read().ok().and_then(|map| {
+                     if matches!(map.get(mid), Some(CacheEntry::Pending)) {
+                        map.revision(mid)
+                     } else {
+                        None
+                     }
+                  }) else {
+                     continue;
+                  };
+                  let items = phoenix_runtime::engine().map_or_default(|engine| {
+                     crate::js::ui::render_accessories(&engine, mid, revision)
+                  });
                   let non_empty = !items.is_empty();
-                  if let Ok(mut map) = CACHE.write() {
-                     cache(&mut map, mid, CacheEntry::Ready(items));
+                  if publish(mid, items, revision, false) {
+                     any_visible |= non_empty;
                   }
-                  any_visible |= non_empty;
                }
                if any_visible {
                   invalidate_discord_windows();
@@ -186,7 +208,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
 
 fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
    if let Ok(map) = CACHE.read()
-      && let Some(entry) = map.get(&message_id)
+      && let Some(entry) = map.get(message_id)
    {
       return match entry {
          CacheEntry::Pending => None,
@@ -195,10 +217,10 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
       };
    }
    let should_queue = CACHE.write().is_ok_and(|mut map| {
-      if map.contains_key(&message_id) {
+      if map.contains_key(message_id) {
          return false;
       }
-      cache(&mut map, message_id, CacheEntry::Pending);
+      map.insert(message_id, CacheEntry::Pending);
       true
    });
    if should_queue {
@@ -211,7 +233,7 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
 fn lookup_cached_tint(message_id: u64) -> Option<u32> {
-   match CACHE.read().ok()?.get(&message_id)? {
+   match CACHE.read().ok()?.get(message_id)? {
       CacheEntry::Ready(items) => items.iter().rev().find_map(|item| item.tint),
       CacheEntry::Pending => None,
    }

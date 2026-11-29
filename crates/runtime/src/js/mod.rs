@@ -714,8 +714,7 @@ impl Engine {
       });
       let path = state().choices_path();
       let write = || -> std::io::Result<()> {
-         fs::create_dir_all(path.parent().expect("the choices path has a parent"))?;
-         fs::write(&path, json?)
+         crate::atomic_file::write_if_changed(&path, &json?)
       };
       if let Err(err) = write() {
          log::error!("{}: {err}", path.display());

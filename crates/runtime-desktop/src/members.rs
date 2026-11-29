@@ -7,7 +7,6 @@
 //! row are pointed at a detour that adds plugin decorations right after it.
 
 use std::{
-   collections::HashMap,
    ffi::c_void,
    sync::{
       LazyLock,
@@ -28,6 +27,10 @@ use crate::{
    accessories::{
       RenderedAccessory,
       invalidate_discord_windows,
+   },
+   cache::{
+      BoundedCache,
+      batch,
    },
    gpui,
 };
@@ -67,7 +70,7 @@ impl Place {
 pub struct Decorations {
    place:  Place,
    active: AtomicUsize,
-   cache:  LazyLock<RwLock<HashMap<u64, CacheEntry>>>,
+   cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
 }
 
@@ -79,7 +82,7 @@ impl Decorations {
       Self {
          place,
          active: AtomicUsize::new(0),
-         cache: LazyLock::new(|| RwLock::new(HashMap::new())),
+         cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
       }
    }
@@ -106,10 +109,7 @@ impl Decorations {
    pub fn set_rendered(&self, user_id: u64, mut items: Vec<RenderedAccessory>) {
       items.sort_by_key(|a| a.priority);
       let changed = self.cache.write().is_ok_and(|mut map| {
-         if map.len() > MAX_CACHE_ENTRIES {
-            map.clear();
-         }
-         let same = matches!(map.get(&user_id), Some(CacheEntry::Ready(old)) if *old == items);
+         let same = matches!(map.get(user_id), Some(CacheEntry::Ready(old)) if *old == items);
          map.insert(user_id, CacheEntry::Ready(items));
          !same
       });
@@ -129,20 +129,31 @@ impl Decorations {
             .name(name.to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
-                  let mut batch = vec![id];
-                  while let Ok(more) = rx.try_recv() {
-                     if !batch.contains(&more) {
-                        batch.push(more);
-                     }
-                  }
-                  for uid in batch {
+                  for uid in batch(id, &rx) {
                      if self.active.load(Ordering::Acquire) == 0 {
                         break;
                      }
-                     let items = phoenix_runtime::engine().map_or_default(|engine| {
+                     let Some(revision) = self.cache.read().ok().and_then(|map| {
+                        if matches!(map.get(uid), Some(CacheEntry::Pending)) {
+                           map.revision(uid)
+                        } else {
+                           None
+                        }
+                     }) else {
+                        continue;
+                     };
+                     let mut items = phoenix_runtime::engine().map_or_default(|engine| {
                         crate::js::ui::render_decorations(&engine, self.place, uid)
                      });
-                     self.set_rendered(uid, items);
+                     items.sort_by_key(|a| a.priority);
+                     let drawn = !items.is_empty();
+                     let published = self.cache.write().is_ok_and(|mut map| {
+                        map.replace_at(uid, revision, CacheEntry::Ready(items))
+                           .is_some()
+                     });
+                     if published && drawn {
+                        invalidate_discord_windows();
+                     }
                   }
                }
             });
@@ -153,7 +164,7 @@ impl Decorations {
    /// What the decorations drew for `user_id`, queueing them when unknown.
    pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
       if let Ok(map) = self.cache.read()
-         && let Some(entry) = map.get(&user_id)
+         && let Some(entry) = map.get(user_id)
       {
          return match entry {
             CacheEntry::Ready(items) if !items.is_empty() => Some(items.clone()),
@@ -161,11 +172,8 @@ impl Decorations {
          };
       }
       let queue = self.cache.write().is_ok_and(|mut map| {
-         if map.contains_key(&user_id) {
+         if map.contains_key(user_id) {
             return false;
-         }
-         if map.len() > MAX_CACHE_ENTRIES {
-            map.clear();
          }
          map.insert(user_id, CacheEntry::Pending);
          true

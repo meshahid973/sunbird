@@ -97,7 +97,8 @@ pub fn list(ix: &Index<'_>) -> Found<List> {
          Op::Offset { reg, base, offset } if reg == first && holds(base) => {
             field_arg = Some(offset);
          },
-         Op::Call(target) => {
+         Op::Call(called) => {
+            let target = through_thunk(ix, called);
             if let Some(field) = field_arg.take()
                && let Some((borrow, ..)) = borrows(ix, target)
             {
@@ -290,6 +291,17 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
          && kept(at, call, fill)
          && kept(mask_at, len_at, mask)
    })
+}
+
+/// Where the `jmp [slot]` thunk at `target` leads, or `target` itself.
+fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
+   let Ok(func) = ix.func(target) else {
+      return target;
+   };
+   match func.head(1).first().map(|step| step.op) {
+      Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
+      _ => target,
+   }
 }
 
 /// `steps` up to the first call or write to `reg`.

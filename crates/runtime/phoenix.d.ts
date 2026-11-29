@@ -977,7 +977,8 @@ declare namespace Phoenix {
       })
     /// Text shown masked, and replaced with `[redacted]` in the plugin's log lines.
     | (SpecBase & { type: "secret"; default?: string; onChange?(value: string): void })
-    /// One of a fixed list, shown as rows with a checkmark. Defaults to the first option.
+    /// One of a fixed list, shown as rows with a checkmark. Defaults to the first option. The
+    /// plugin may assign the setting another option to move the checkmark, which skips `onChange`.
     | (SpecBase & {
         type: "select";
         options: readonly { value: string; label?: string }[];
@@ -999,7 +1000,9 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" } ? never : K]: SettingValue<S[K]>;
+  } & {
+    -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
   };
 
   interface Settings {
@@ -1426,6 +1429,31 @@ declare namespace Phoenix {
     /// Buttons side by side.
     | { type: "buttons"; buttons: ProfileAction[] };
 
+  interface UserPanel {
+    /// One line each unless broken with `\n`; text past the panel's width is cut, so wrap
+    /// long text yourself.
+    title: string;
+    subtitle?: string;
+    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end`
+    /// under its ends, like a song's elapsed and total time.
+    progress?: { value: number; start?: string; end?: string };
+    buttons?: UserPanelButton[];
+  }
+
+  interface UserPanelButton {
+    label: string;
+    /// SVG source, drawn in Discord's icon color in place of `label`.
+    icon?: string;
+    /// Draws the icon in the theme's accent color, like a toggle that is on.
+    active?: boolean;
+    onPress(): void;
+  }
+
+  interface UserPanelHandle {
+    (): void;
+    update(panel: UserPanel | null): void;
+  }
+
   /// A drawable in Phoenix's resources, like `res://ic_mana_puzzle_piece_plus`.
   type Icon = string;
 
@@ -1649,6 +1677,20 @@ declare namespace Phoenix {
     /// mobile; no-op on desktop). Absent on runtimes from before it. Call the returned function
     /// to re-enable haptics.
     disableHaptics?(): Remover;
+    /// Open Android's file picker and save a TTF or OTF for this plugin. Resolves false on cancel.
+    importFont?(): Promise<boolean>;
+    /// Puts the imported font or Android's own face in place of Discord's UI font (gg sans), or
+    /// leaves Discord's with "discord". Text drawn from then on uses it; text already on screen
+    /// changes once Discord restarts, so a switch back to "discord" applies only then. The import
+    /// stays saved, so "imported" can be picked again later. Resolves true once applied.
+    setDefaultFont?(selection: "discord" | "system" | "imported"): Promise<boolean>;
+    /// Relaunches Discord (Android only), and throws if it could not.
+    restart?(): void;
+    /// A panel above the account row at the foot of the channel list: `title` over `subtitle`,
+    /// then `buttons` spread across its width. Draw it anew with `update`, or pass `null` to
+    /// hide it until the next `update`. Only Desktop Phoenix on Windows draws it for now;
+    /// elsewhere it does nothing.
+    addUserPanel(panel: UserPanel): UserPanelHandle;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
