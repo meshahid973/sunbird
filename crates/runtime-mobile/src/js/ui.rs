@@ -374,6 +374,8 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       add_mount(ctx, plugin, &ui)?;
    }
    add_notify(ctx, plugin, &ui)?;
+   #[cfg(target_os = "android")]
+   add_fonts(ctx, plugin, &ui)?;
    let owner = plugin.to_owned();
    ui.set(
       "disableHaptics",
@@ -455,6 +457,53 @@ fn add_sheets<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::
 
 fn not_drawn() -> String {
    "Phoenix's view tree is not up yet".to_owned()
+}
+
+/// `phoenix.ui.importFont` and `setDefaultFont`, for Android's default text
+/// face, and `restart` to apply one everywhere.
+#[cfg(target_os = "android")]
+fn add_fonts<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
+   let owner = plugin.to_owned();
+   ui.set(
+      "importFont",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         let plugin = owner.clone();
+         in_background(&ctx, &owner, move || {
+            Settlement::Bool(crate::fonts::import(&plugin))
+         })
+      })?,
+   )?;
+   let owner = plugin.to_owned();
+   ui.set(
+      "setDefaultFont",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, selection: String| {
+         use crate::fonts::Face;
+         let face = match selection.as_str() {
+            "imported" => Some(Face::Imported),
+            "system" => Some(Face::System),
+            "discord" => None,
+            _ => {
+               return Err(Exception::throw_type(
+                  &ctx,
+                  "invalid default font selection",
+               ));
+            },
+         };
+         let plugin = owner.clone();
+         in_background(&ctx, &owner, move || {
+            Settlement::Bool(face.map_or(Ok(true), |face| {
+               crate::fonts::apply(&plugin, face).map(|()| true)
+            }))
+         })
+      })?,
+   )?;
+   ui.set(
+      "restart",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+         crate::install::restart().map_err(|err| Exception::throw_message(&ctx, &err))
+      })?,
+   )?;
+   Ok(())
 }
 
 fn add_notify<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {

@@ -32,6 +32,7 @@ use phoenix_sigs::{
    },
 };
 
+mod atomic_file;
 pub mod console;
 pub mod discord;
 pub mod fetch;
