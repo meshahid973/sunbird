@@ -1,8 +1,14 @@
 //! Messages shown only on this device, fed to Phoenix's own message handlers.
 
-use std::time::{
-   SystemTime,
-   UNIX_EPOCH,
+use std::{
+   sync::atomic::{
+      AtomicU64,
+      Ordering,
+   },
+   time::{
+      SystemTime,
+      UNIX_EPOCH,
+   },
 };
 
 use serde::Serialize;
@@ -12,6 +18,18 @@ use crate::gateway;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const EPHEMERAL: u32 = 1 << 6;
+static LAST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Keep IDs distinct within a process, even if the clock goes backwards.
+fn next_id(last: &AtomicU64, millis: u64) -> Option<u64> {
+   let base = millis.saturating_sub(DISCORD_EPOCH_MS).min(u64::MAX >> 22) << 22;
+   let previous = last
+      .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+         id.checked_add(1).map(|next| next.max(base))
+      })
+      .ok()?;
+   Some((previous + 1).max(base))
+}
 
 #[derive(Serialize)]
 struct Author<'a> {
@@ -71,7 +89,7 @@ pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<Str
       .duration_since(UNIX_EPOCH)
       .unwrap_or_default();
    let millis = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-   let id = (millis.saturating_sub(DISCORD_EPOCH_MS) << 22).to_string();
+   let id = next_id(&LAST_ID, millis)?.to_string();
    let timestamp = iso8601(now.as_secs(), now.subsec_millis());
    let message = LocalMessage {
       id: &id,
@@ -151,4 +169,47 @@ fn iso8601(secs: u64, millis: u32) -> String {
       rest % 3600 / 60,
       rest % 60
    )
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn local_ids_increase_within_a_millisecond_and_after_clock_rollback() {
+      let last = AtomicU64::new(0);
+      let now = DISCORD_EPOCH_MS + 100;
+      let first = next_id(&last, now).unwrap();
+      assert_eq!(first, 100 << 22);
+      assert_eq!(next_id(&last, now), Some(first + 1));
+      assert_eq!(next_id(&last, now - 1), Some(first + 2));
+      assert_eq!(next_id(&last, now + 1), Some(101 << 22));
+      last.store((102 << 22) - 1, Ordering::Relaxed);
+      assert_eq!(next_id(&last, now), Some(102 << 22));
+      last.store(u64::MAX, Ordering::Relaxed);
+      assert_eq!(next_id(&last, now), None);
+   }
+
+   #[test]
+   fn local_ids_are_unique_across_threads() {
+      let last = AtomicU64::new(0);
+      let now = DISCORD_EPOCH_MS + 100;
+      let mut ids = std::thread::scope(|scope| {
+         let last = &last;
+         let threads = (0..4)
+            .map(|_| {
+               scope.spawn(move || {
+                  (0..64).map(|_| next_id(last, now).unwrap()).collect::<Vec<_>>()
+               })
+            })
+            .collect::<Vec<_>>();
+         threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+      });
+      ids.sort_unstable();
+      let first = 100 << 22;
+      assert_eq!(ids, (first..first + 256).collect::<Vec<_>>());
+   }
 }
