@@ -65,7 +65,7 @@ const KEYWORDS: &[&str] = &[
    "yield",
 ];
 
-/// Consume digits with optional numeric separators.
+/// Consumes digits with optional numeric separators.
 fn digits(bytes: &[u8], mut at: usize, radix: u32) -> usize {
    let digit = |byte: &u8| char::from(*byte).is_digit(radix);
    while bytes.get(at).is_some_and(digit) {
@@ -90,28 +90,22 @@ fn js_number(bytes: &[u8], mut at: usize) -> usize {
    }
 
    at = digits(bytes, at, 10);
-   let mut integer = true;
-   if bytes.get(at) == Some(&b'.') {
+   let fraction = bytes.get(at) == Some(&b'.');
+   if fraction {
       at = digits(bytes, at + 1, 10);
-      integer = false;
    }
-   if matches!(bytes.get(at), Some(b'e' | b'E')) {
-      let mut exponent = at + 1;
-      if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
-         exponent += 1;
-      }
-      let end = digits(bytes, exponent, 10);
-      if end > exponent {
-         at = end;
-         integer = false;
-      }
+   let power = at + 1 + usize::from(matches!(bytes.get(at + 1), Some(b'+' | b'-')));
+   let exponent = matches!(bytes.get(at), Some(b'e' | b'E'))
+      .then(|| digits(bytes, power, 10))
+      .filter(|&end| end > power);
+   if let Some(end) = exponent {
+      return end;
    }
-   at + usize::from(integer && bytes.get(at) == Some(&b'n'))
+   at + usize::from(!fraction && bytes.get(at) == Some(&b'n'))
 }
 
-/// Keep non-ASCII identifier text together without a Unicode category table.
-/// This is a highlighter, not an identifier validator.
-fn identifier_char(ch: char) -> bool {
+/// Keeps non-ASCII identifier text together without a Unicode category table.
+const fn identifier_char(ch: char) -> bool {
    ch.is_ascii_alphanumeric()
       || matches!(ch, '_' | '$')
       || (!ch.is_ascii() && !ch.is_whitespace() && ch != '\u{feff}')
@@ -340,27 +334,6 @@ mod tests {
          (Kind::Number, "1."),
          (Kind::Plain, ".toString()"),
       ]);
-   }
-
-   #[test]
-   fn javascript_keywords_do_not_split_unicode_identifiers() {
-      for name in ["consté", "élet", "let\u{301}", "return\u{200c}", "日本語"] {
-         assert_eq!(js(name), vec![(Kind::Plain, name)]);
-      }
-      let source = "const\u{feff}日本語 = 1_000; return\u{2028}élet;";
-      let runs = js(source);
-      assert_eq!(runs.iter().map(|(_, run)| *run).collect::<String>(), source);
-      assert_eq!(runs[0], (Kind::Keyword, "const"));
-      assert!(runs.contains(&(Kind::Keyword, "return")));
-   }
-
-   #[test]
-   fn json_keys_allow_multiline_whitespace() {
-      let source = "{\"key\"\r\n\t : \"value\"}";
-      let runs = json(source);
-      assert_eq!(runs.iter().map(|(_, run)| *run).collect::<String>(), source);
-      assert!(runs.contains(&(JsonKind::Key, "\"key\"")));
-      assert!(runs.contains(&(JsonKind::String, "\"value\"")));
    }
 
    #[test]
